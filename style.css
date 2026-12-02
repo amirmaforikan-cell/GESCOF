@@ -187,3 +187,11 @@ table.list tfoot td { font-weight: 700; background: #fafafa; }
   main { padding: 16px; }
   .row2 { grid-template-columns: 1fr; }
 }
+
+/* ---------- État de synchronisation ---------- */
+#sync-status { font-size: 12px; padding: 8px 16px; color: #9ca3af; border-bottom: 1px solid #2f3543; }
+#sync-status.ok { color: #86efac; }
+#sync-status.warn { color: #fcd34d; }
+#sync-status.err { color: #fca5a5; }
+#sync-status button { background: none; border: 0; color: inherit; padding: 0; cursor: pointer; text-decoration: underline; font-size: 12px; }
+@media (max-width: 760px) { #sync-status { padding: 4px 16px; } }

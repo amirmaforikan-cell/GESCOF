@@ -71,12 +71,273 @@ function load() {
 
 function save() {
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); }
-  catch (e) { toast('Impossible d\'enregistrer les données dans ce navigateur', true); }
+  catch (e) { if (!sync.on) toast('Impossible d\'enregistrer les données dans ce navigateur', true); }
+  if (sync.on) scheduleSync();
 }
 
 let db = load();
 let view = 'dashboard';
 try { view = localStorage.getItem('gescof-view') || 'dashboard'; } catch (e) { /* ignore */ }
+
+/* ================= Synchronisation multi-appareils =================
+ * Actif uniquement quand l'application est servie par server.js.
+ * Chaque appareil garde une copie locale (utilisable hors connexion) et
+ * envoie/reçoit les modifications enregistrement par enregistrement.
+ * L'empreinte de chaque enregistrement tel que connu du serveur est gardée
+ * dans sync.snap pour détecter ce qui a changé localement.
+ */
+const SYNC_KEY = 'gescof-sync-v1';
+const SYNC_COLS = ['menu', 'tables', 'orders', 'stock', 'expenses'];
+const POLL_MS = 3000;
+const sync = { on: false, ready: false, online: false, needCode: false, rev: 0, serverId: '', snap: null,
+  busy: null, again: false, timer: null, pendingBatch: null, renderPending: false };
+let accessCode = '';
+try { accessCode = localStorage.getItem('gescof-code') || ''; } catch (e) { /* ignore */ }
+
+const clone = (x) => JSON.parse(JSON.stringify(x));
+const round3 = (n) => Math.round(n * 1000) / 1000;
+const onum = (o) => (o && o.number) || '…';
+
+function fingerprint(obj) {
+  const s = JSON.stringify(obj);
+  let x = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) { x ^= s.charCodeAt(i); x = Math.imul(x, 16777619); }
+  return (x >>> 0).toString(36) + '.' + s.length.toString(36);
+}
+function emptySnap() { const s = { settings: '', qty: {} }; SYNC_COLS.forEach((c) => { s[c] = {}; }); return s; }
+function emptyDb() { const d = defaults(); SYNC_COLS.forEach((c) => { d[c] = []; }); return d; }
+function setSnap(col, rec) { sync.snap[col][rec.id] = fingerprint(rec); if (col === 'stock') sync.snap.qty[rec.id] = num(rec.qty); }
+function dropSnap(col, id) { delete sync.snap[col][id]; if (col === 'stock') delete sync.snap.qty[id]; }
+
+function persistLocal() {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); } catch (e) { /* les données sont sur le serveur */ }
+  try { localStorage.setItem(SYNC_KEY, JSON.stringify({ rev: sync.rev, serverId: sync.serverId, snap: sync.snap })); } catch (e) { /* ignore */ }
+}
+
+function collectChanges() {
+  const s = sync.snap, out = [];
+  if (fingerprint(db.settings) !== s.settings) out.push({ col: 'settings', id: 'main', rec: clone(db.settings) });
+  SYNC_COLS.forEach((c) => {
+    const seen = new Set();
+    db[c].forEach((r) => {
+      seen.add(r.id);
+      if (s[c][r.id] === fingerprint(r)) return;
+      const ch = { col: c, id: r.id, rec: clone(r) };
+      if (c === 'stock') ch.delta = round3(num(r.qty) - (s.qty[r.id] || 0));
+      out.push(ch);
+    });
+    Object.keys(s[c]).forEach((id) => { if (!seen.has(id)) out.push({ col: c, id, deleted: true }); });
+  });
+  return out;
+}
+
+/* Considère les changements envoyés comme connus du serveur. */
+function markSent(changes) {
+  changes.forEach((ch) => {
+    if (ch.col === 'settings') sync.snap.settings = fingerprint(ch.rec);
+    else if (ch.deleted) dropSnap(ch.col, ch.id);
+    else setSnap(ch.col, ch.rec);
+  });
+}
+
+/* Intègre les changements reçus du serveur sans écraser ce qui n'a pas encore été envoyé. */
+function applyRemote(changes) {
+  let touched = false;
+  changes.forEach(({ col, id, rec }) => {
+    if (col === 'settings') {
+      if (fingerprint(db.settings) === sync.snap.settings) { db.settings = clone(rec); touched = true; sync.snap.settings = fingerprint(db.settings); }
+      else sync.snap.settings = fingerprint(rec);
+      return;
+    }
+    const list = db[col];
+    if (!list) return;
+    const idx = list.findIndex((r) => r.id === id);
+    const local = idx >= 0 ? list[idx] : null;
+    if (rec._deleted) {
+      if (local) { list.splice(idx, 1); touched = true; }
+      dropSnap(col, id);
+      return;
+    }
+    const pending = local ? sync.snap[col][id] !== fingerprint(local) : id in sync.snap[col];
+    if (!pending) {
+      if (local) list[idx] = clone(rec); else list.push(clone(rec));
+      setSnap(col, rec); touched = true;
+      return;
+    }
+    if (local && col === 'stock') { local.qty = round3(num(rec.qty) + (num(local.qty) - (sync.snap.qty[id] || 0))); touched = true; }
+    if (local && col === 'orders' && rec.number && !local.number) { local.number = rec.number; touched = true; }
+    setSnap(col, rec);
+  });
+  return touched;
+}
+
+async function api(method, url, body) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const r = await fetch(url, {
+      method, cache: 'no-store', signal: ctrl.signal,
+      headers: { 'Content-Type': 'application/json', 'X-Gescof-Code': accessCode },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw Object.assign(new Error(data.error || 'Erreur ' + r.status), { status: r.status });
+    return data;
+  } finally { clearTimeout(t); }
+}
+
+function scheduleSync() {
+  clearTimeout(sync.timer);
+  sync.timer = setTimeout(syncNow, 150);
+}
+
+function syncNow() {
+  if (!sync.ready) return Promise.resolve();
+  if (sync.busy) { sync.again = true; return sync.busy; }
+  sync.busy = (async () => {
+    do {
+      sync.again = false;
+      const changes = collectChanges();
+      const prevSnap = changes.length ? clone(sync.snap) : null;
+      let batchId = '';
+      if (changes.length) {
+        const key = fingerprint(changes);
+        batchId = sync.pendingBatch && sync.pendingBatch.key === key ? sync.pendingBatch.id : uid();
+        sync.pendingBatch = { key, id: batchId };
+        markSent(changes);
+      }
+      try {
+        const res = changes.length
+          ? await api('POST', '/api/sync', { since: sync.rev, batchId, changes })
+          : await api('GET', '/api/changes?since=' + sync.rev);
+        sync.pendingBatch = null;
+        if (res.serverId !== sync.serverId) { // serveur réinstallé ou données remplacées
+          sync.serverId = ''; sync.ready = false;
+          setTimeout(connect, 0);
+          break;
+        }
+        const touched = applyRemote(res.changes);
+        sync.rev = res.rev;
+        setOnline(true);
+        if (changes.length || res.changes.length) persistLocal();
+        if (touched) afterRemote();
+      } catch (e) {
+        if (prevSnap) sync.snap = prevSnap;
+        syncError(e);
+        break;
+      }
+    } while (sync.again);
+    sync.busy = null;
+    updateSyncStatus();
+  })();
+  return sync.busy;
+}
+
+function syncError(e) {
+  if (e.status === 401) { sync.ready = false; sync.needCode = true; updateSyncStatus(); askCode(e.message); return; }
+  if (e.status === 429) toast(e.message, true);
+  setOnline(false);
+}
+
+function setOnline(v) {
+  if (sync.online !== v && sync.serverId) toast(v ? 'Connexion au serveur rétablie' : 'Serveur injoignable : les modifications seront envoyées au retour de la connexion', !v);
+  sync.online = v;
+  updateSyncStatus();
+}
+
+/* Après réception de modifications d'un autre appareil. */
+function afterRemote() {
+  if (cur.id) {
+    const o = db.orders.find((x) => x.id === cur.id);
+    if (!o || o.status !== 'open') { toast(`La commande #${onum(o || cur)} a été ${o && o.status === 'paid' ? 'encaissée' : 'fermée'} sur un autre appareil`); cur = newDraft(); }
+    else if (!cur.number && o.number) cur.number = o.number;
+  }
+  const a = document.activeElement;
+  if (a && $('#main').contains(a) && a.matches('input, textarea, select')) { sync.renderPending = true; return; }
+  render();
+}
+
+function updateSyncStatus() {
+  const el = $('#sync-status');
+  if (!el) return;
+  if (!sync.on) { el.innerHTML = '💾 Données sur cet appareil'; el.className = ''; return; }
+  if (sync.needCode) { el.innerHTML = '<button data-action="ask-code">🔒 Code d\'accès requis</button>'; el.className = 'err'; return; }
+  if (!sync.serverId) { el.textContent = '⏳ Connexion au serveur…'; el.className = 'warn'; return; }
+  const pending = collectChanges().length;
+  if (sync.online) { el.textContent = pending ? `🔄 Envoi de ${pending} modif.…` : '🟢 Synchronisé'; el.className = 'ok'; }
+  else { el.textContent = `🟠 Hors ligne${pending ? ` · ${pending} modif. en attente` : ''}`; el.className = 'warn'; }
+}
+
+function askCode(msg) {
+  if (!$('#modal').hidden && $('#codeform')) return;
+  openModal(`<h2>🔒 Code d'accès</h2>
+    <form id="codeform">
+      <p class="muted small">Saisissez le code affiché dans la fenêtre du serveur GESCOF. Il ne sera demandé qu'une fois sur cet appareil.</p>
+      ${msg && accessCode ? `<p class="small" style="color:var(--danger)">${esc(msg)}</p>` : ''}
+      <label>Code<input name="code" inputmode="numeric" autocomplete="off" required></label>
+      <div class="actions"><button class="btn primary">Valider</button></div>
+    </form>`);
+  $('#codeform').onsubmit = (e) => {
+    e.preventDefault();
+    accessCode = e.target.elements.code.value.trim();
+    try { localStorage.setItem('gescof-code', accessCode); } catch (err) { /* ignore */ }
+    sync.needCode = false;
+    closeModal();
+    if (sync.serverId) { sync.ready = true; syncNow(); } else connect();
+  };
+}
+
+/* Première connexion d'un appareil (ou serveur réinitialisé). */
+async function connect() {
+  updateSyncStatus();
+  try {
+    let data = await api('GET', '/api/changes?since=0');
+    if (!data.initialized) {
+      // Serveur neuf : on lui envoie les données de cet appareil comme point de départ.
+      try { data = await api('POST', '/api/init', { db }); }
+      catch (e) { if (e.status !== 409) throw e; data = await api('GET', '/api/changes?since=0'); }
+    }
+    db = emptyDb();
+    sync.snap = emptySnap();
+    applyRemote(data.changes);
+    sync.serverId = data.serverId;
+    sync.rev = data.rev;
+    sync.ready = true;
+    cur = newDraft();
+    persistLocal();
+    setOnline(true);
+    render();
+  } catch (e) {
+    syncError(e);
+    if (e.status !== 401) setTimeout(connect, 5000);
+  }
+}
+
+async function startSync() {
+  if (!/^https?:$/.test(location.protocol)) { updateSyncStatus(); return; }
+  try {
+    const p = await api('GET', '/api/ping');
+    if (p.app !== 'gescof') throw new Error();
+  } catch (e) { updateSyncStatus(); return; } // simple hébergement de fichiers : mode local
+  sync.on = true;
+  let meta = {};
+  try { meta = JSON.parse(localStorage.getItem(SYNC_KEY)) || {}; } catch (e) { /* ignore */ }
+  setInterval(() => { if (!document.hidden) syncNow(); }, POLL_MS);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) syncNow(); });
+  document.addEventListener('focusout', () => setTimeout(() => {
+    if (sync.renderPending && !(document.activeElement && $('#main').contains(document.activeElement) && document.activeElement.matches('input, textarea, select'))) {
+      sync.renderPending = false; render();
+    }
+  }, 0));
+  if (meta.serverId && meta.snap) {
+    Object.assign(sync, { serverId: meta.serverId, rev: meta.rev || 0, snap: { ...emptySnap(), ...meta.snap }, ready: true });
+    render();
+    syncNow();
+  } else {
+    render();
+    connect();
+  }
+}
 
 /* ================= Helpers métier ================= */
 const subtotal = (o) => sum(o.items, (i) => i.price * i.qty);
@@ -204,7 +465,7 @@ function printReceipt(o) {
     <h1>${esc(s.name)}</h1>
     ${s.address ? `<div class="c">${esc(s.address)}</div>` : ''}
     ${s.phone ? `<div class="c">Tél : ${esc(s.phone)}</div>` : ''}
-    <hr><div>Ticket n° ${o.number}<br>${dateTimeFmt(o.paidAt || o.createdAt)}<br>${esc(tableName(o.tableId))}</div><hr>
+    <hr><div>Ticket n° ${onum(o)}<br>${dateTimeFmt(o.paidAt || o.createdAt)}<br>${esc(tableName(o.tableId))}</div><hr>
     <table>${o.items.map((i) => `<tr><td>${i.qty} x ${esc(i.name)}</td><td class="r">${money(i.qty * i.price)}</td></tr>`).join('')}</table>
     <hr><table>
       ${o.discount ? `<tr><td>Sous-total</td><td class="r">${money(sub)}</td></tr><tr><td>Remise</td><td class="r">-${money(o.discount)}</td></tr>` : ''}
@@ -219,7 +480,7 @@ function printReceipt(o) {
 function printKitchen(o) {
   printHtml(`
     <h1>BON CUISINE</h1>
-    <div class="c big">#${o.number} — ${esc(tableName(o.tableId))}</div>
+    <div class="c big">#${onum(o)} — ${esc(tableName(o.tableId))}</div>
     <div class="c">${timeFmt(o.updatedAt || o.createdAt)}</div><hr>
     <table>${o.items.map((i) => `<tr class="t"><td>${i.qty} x</td><td>${esc(i.name)}</td></tr>`).join('')}</table>
     ${o.note ? `<hr><div><b>Note :</b> ${esc(o.note)}</div>` : ''}`);
@@ -268,7 +529,7 @@ views.dashboard = () => {
   </div>
   <div class="two-col">
     <div class="card"><h2>Commandes en cours</h2>
-      ${open.length ? `<table class="list"><tbody>${open.map((o) => `<tr><td>#${o.number}</td><td>${esc(tableName(o.tableId))}</td><td class="muted">${timeFmt(o.createdAt)}</td><td class="num">${money(orderTotal(o))}</td><td class="act"><button class="btn sm" data-action="pos-resume" data-id="${o.id}">Ouvrir</button></td></tr>`).join('')}</tbody></table>`
+      ${open.length ? `<table class="list"><tbody>${open.map((o) => `<tr><td>#${onum(o)}</td><td>${esc(tableName(o.tableId))}</td><td class="muted">${timeFmt(o.createdAt)}</td><td class="num">${money(orderTotal(o))}</td><td class="act"><button class="btn sm" data-action="pos-resume" data-id="${o.id}">Ouvrir</button></td></tr>`).join('')}</tbody></table>`
         : '<p class="empty">Aucune commande en cours.</p>'}
     </div>
     <div class="card"><h2>Alertes stock</h2>
@@ -294,7 +555,7 @@ views.pos = () => {
   <header class="page-head"><h1>Caisse</h1>
     <div class="tools"><button class="btn" data-action="pos-new">+ Nouvelle commande</button></div></header>
   ${open.length ? `<div class="chips"><span class="muted small">En cours :</span>${open.map((o) =>
-    `<button class="chip ${cur.id === o.id ? 'active' : ''}" data-action="pos-resume" data-id="${o.id}">#${o.number} · ${esc(tableName(o.tableId))} · ${money(orderTotal(o))}</button>`).join('')}</div>` : ''}
+    `<button class="chip ${cur.id === o.id ? 'active' : ''}" data-action="pos-resume" data-id="${o.id}">#${onum(o)} · ${esc(tableName(o.tableId))} · ${money(orderTotal(o))}</button>`).join('')}</div>` : ''}
   <div class="pos">
     <section>
       <div class="tabs">${cats.map((c) => `<button class="tab ${c === posCat ? 'active' : ''}" data-action="pos-cat" data-cat="${esc(c)}">${esc(c)}</button>`).join('')}</div>
@@ -309,13 +570,13 @@ views.pos = () => {
       }).join('') || '<p class="empty">Aucun plat dans le menu. Ajoutez-en dans l\'onglet Menu.</p>'}</div>
     </section>
     <section class="card pos-ticket">
-      <h2>${cur.id ? 'Commande #' + cur.number : 'Nouvelle commande'}</h2>
+      <h2>${cur.id ? 'Commande #' + onum(cur) : 'Nouvelle commande'}</h2>
       <label>Table
         <select data-change="pos-table">
           <option value="">À emporter</option>
           ${db.tables.map((t) => {
             const other = open.find((o) => o.tableId === t.id && o.id !== cur.id);
-            return `<option value="${t.id}" ${t.id === cur.tableId ? 'selected' : ''}>${esc(t.name)}${other ? ' (occupée #' + other.number + ')' : ''}</option>`;
+            return `<option value="${t.id}" ${t.id === cur.tableId ? 'selected' : ''}>${esc(t.name)}${other ? ' (occupée #' + onum(other) + ')' : ''}</option>`;
           }).join('')}
         </select></label>
       <div class="lines">${cur.items.length ? cur.items.map((i, idx) => `
@@ -343,7 +604,7 @@ function persistDraft() {
   if (o) {
     Object.assign(o, { tableId: cur.tableId, items: cur.items.map((i) => ({ ...i })), note: cur.note, updatedAt: now });
   } else {
-    o = { id: uid(), number: db.seq++, tableId: cur.tableId, items: cur.items.map((i) => ({ ...i })), note: cur.note,
+    o = { id: uid(), number: sync.on ? null : db.seq++, tableId: cur.tableId, items: cur.items.map((i) => ({ ...i })), note: cur.note,
       status: 'open', discount: 0, createdAt: now, updatedAt: now };
     db.orders.push(o);
     cur.id = o.id; cur.number = o.number;
@@ -362,7 +623,7 @@ function resumeOrder(id) {
 
 function payModal(o) {
   const sub = subtotal(o);
-  openModal(`<h2>Encaisser la commande #${o.number}</h2>
+  openModal(`<h2>Encaisser la commande #${onum(o)}</h2>
     <form id="payform">
       <div class="muted small" style="text-align:center">${esc(tableName(o.tableId))} · ${o.items.reduce((s, i) => s + i.qty, 0)} article(s)</div>
       <div class="big-amount" id="pay-total">${money(sub)}</div>
@@ -385,19 +646,24 @@ function payModal(o) {
     return { discount, total, received };
   };
   f.oninput = calc;
-  f.onsubmit = (e) => {
+  f.onsubmit = async (e) => {
     e.preventDefault();
     const { discount, total, received } = calc();
     if (received && received < total) { toast('Le montant reçu est inférieur au total', true); return; }
-    Object.assign(o, { discount, payment: f.elements.payment.value, received: received || 0, status: 'paid', paidAt: new Date().toISOString() });
-    consumeStock(o);
+    // L'objet a pu être remplacé par une synchronisation pendant que la fenêtre était ouverte.
+    const order = findById(db.orders, o.id) || o;
+    if (order.status !== 'open') { closeModal(); toast(`La commande #${onum(order)} n'est plus en cours (déjà encaissée ou annulée)`, true); render(); return; }
+    Object.assign(order, { discount, payment: f.elements.payment.value, received: received || 0, status: 'paid', paidAt: new Date().toISOString() });
+    if (!sync.on) consumeStock(order); // avec le serveur, le stock est déduit côté serveur
     save();
     const print = f.elements.print.checked;
     closeModal();
-    if (cur.id === o.id) cur = newDraft();
-    toast(`Commande #${o.number} encaissée : ${money(total)}`);
+    if (cur.id === order.id) cur = newDraft();
     render();
-    if (print) printReceipt(o);
+    if (sync.on) await syncNow();
+    const fresh = findById(db.orders, order.id) || order;
+    toast(`Commande #${onum(fresh)} encaissée : ${money(total)}`);
+    if (print) printReceipt(fresh);
   };
 }
 
@@ -423,7 +689,7 @@ views.orders = () => {
   <div class="card table-wrap"><table class="list">
     <thead><tr><th>N°</th><th>Heure</th><th>Table</th><th>Articles</th><th>Statut</th><th>Paiement</th><th class="num">Total</th><th></th></tr></thead>
     <tbody>${list.map((o) => `<tr>
-      <td><b>#${o.number}</b></td>
+      <td><b>#${onum(o)}</b></td>
       <td>${timeFmt(o.createdAt)}</td>
       <td>${esc(tableName(o.tableId))}</td>
       <td class="small">${o.items.map((i) => `${i.qty}× ${esc(i.name)}`).join(', ')}</td>
@@ -450,7 +716,7 @@ views.tables = () => {
     const o = open.find((x) => x.tableId === t.id);
     return `<div class="table-card ${o ? 'busy' : ''}" data-action="table-open" data-id="${t.id}" role="button" tabindex="0">
       <h3>${esc(t.name)}</h3>
-      <div class="meta">${o ? `Occupée · #${o.number} · depuis ${timeFmt(o.createdAt)}<br><b>${money(orderTotal(o))}</b>` : 'Libre'}</div>
+      <div class="meta">${o ? `Occupée · #${onum(o)} · depuis ${timeFmt(o.createdAt)}<br><b>${money(orderTotal(o))}</b>` : 'Libre'}</div>
       <div class="tools"><button class="btn sm" data-action="table-edit" data-id="${t.id}">Renommer</button><button class="btn sm danger" data-action="table-del" data-id="${t.id}">Suppr.</button></div>
     </div>`;
   }).join('') || '<p class="empty">Aucune table.</p>'}</div>`;
@@ -662,17 +928,24 @@ const actions = {
     if (i.qty <= 0) cur.items.splice(+d.idx, 1);
     render();
   },
-  'pos-save': () => {
+  'ask-code': () => askCode(),
+  'pos-save': async () => {
     const o = persistDraft();
-    toast(`Commande #${o.number} enregistrée`);
     cur = newDraft();
     render();
+    if (sync.on) await syncNow();
+    toast(`Commande #${onum(findById(db.orders, o.id) || o)} enregistrée`);
   },
-  'pos-kitchen': () => { const o = persistDraft(); render(); printKitchen(o); },
+  'pos-kitchen': async () => {
+    const o = persistDraft();
+    render();
+    if (sync.on) await syncNow();
+    printKitchen(findById(db.orders, o.id) || o);
+  },
   'pos-pay': () => { const o = persistDraft(); render(); payModal(o); },
   'pos-cancel': () => {
     if (cur.id) {
-      if (!confirm(`Annuler la commande #${cur.number} ?`)) return;
+      if (!confirm(`Annuler la commande #${onum(cur)} ?`)) return;
       const o = findById(db.orders, cur.id);
       if (o) { o.status = 'cancelled'; o.updatedAt = new Date().toISOString(); }
       save();
@@ -790,7 +1063,7 @@ const actions = {
     toast('Sauvegarde téléchargée');
   },
   reset: () => {
-    if (!confirm('Effacer TOUTES les données ? Cette action est irréversible.')) return;
+    if (!confirm(`Effacer TOUTES les données${sync.on ? ' sur TOUS les appareils connectés' : ''} ? Cette action est irréversible.`)) return;
     if (prompt('Tapez EFFACER pour confirmer') !== 'EFFACER') return;
     db = defaults(); cur = newDraft(); save(); render();
     toast('Données réinitialisées');
@@ -831,7 +1104,7 @@ const changes = {
       try {
         const data = JSON.parse(reader.result);
         if (!data || !Array.isArray(data.menu) || !Array.isArray(data.orders)) throw new Error('format');
-        if (!confirm('Remplacer toutes les données actuelles par cette sauvegarde ?')) return;
+        if (!confirm(`Remplacer toutes les données actuelles${sync.on ? ' (sur tous les appareils connectés)' : ''} par cette sauvegarde ?`)) return;
         const base = defaults();
         db = { ...base, ...data, settings: { ...base.settings, ...(data.settings || {}) } };
         cur = newDraft(); save(); render();
@@ -847,7 +1120,11 @@ const changes = {
 function render() {
   if (!views[view]) view = 'dashboard';
   try { localStorage.setItem('gescof-view', view); } catch (e) { /* ignore */ }
-  $('#main').innerHTML = views[view]();
+  $('#main').innerHTML = sync.on && !sync.serverId
+    ? `<div class="card empty" style="margin-top:40px"><h2>⏳ Connexion au serveur GESCOF…</h2>
+       <p>Récupération des données partagées. Vérifiez que l'ordinateur serveur est allumé et sur le même réseau Wi-Fi.</p></div>`
+    : views[view]();
+  updateSyncStatus();
   $('#resto-name').textContent = db.settings.name;
   document.title = `${db.settings.name} – GESCOF`;
   document.querySelectorAll('#nav button').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
@@ -882,3 +1159,4 @@ window.addEventListener('beforeunload', (e) => {
 });
 
 render();
+startSync();
